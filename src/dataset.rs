@@ -403,13 +403,25 @@ struct Draw {
     boundary: bool,
 }
 
-fn label(spec: &DatasetSpec, d: &Draw) -> Result<DatasetRow> {
+fn label(
+    spec: &DatasetSpec,
+    d: &Draw,
+    svi: Option<&crate::surface::SviParams>,
+) -> Result<DatasetRow> {
+    let vol = match svi {
+        Some(s) => {
+            let k = d.moneyness.ln() - (d.rate - d.dividend_yield) * d.expiry;
+            s.vol(k, d.expiry)
+                .clamp(crate::limits::MIN_VOL, crate::limits::MAX_VOL)
+        }
+        None => d.volatility,
+    };
     let p = OptionParams::builder()
         .spot(spec.spot)
         .strike(spec.spot * d.moneyness)
         .rate(d.rate)
         .dividend_yield(d.dividend_yield)
-        .volatility(d.volatility)
+        .volatility(vol)
         .expiry(d.expiry)
         .build()?;
     let kind = if d.is_call {
@@ -550,6 +562,19 @@ fn fnv1a(rows: &[DatasetRow]) -> u64 {
 /// ```
 #[allow(clippy::needless_range_loop)]
 pub fn generate(spec: &DatasetSpec) -> Result<Dataset> {
+    generate_inner(spec, None)
+}
+
+/// Like [`generate`], but replaces the flat sampled volatility with the
+/// smile-consistent implied volatility from `svi` at each row's log-forward
+/// moneyness and expiry.
+#[allow(clippy::needless_range_loop)]
+pub fn generate_with_svi(spec: &DatasetSpec, svi: &crate::surface::SviParams) -> Result<Dataset> {
+    generate_inner(spec, Some(svi))
+}
+
+#[allow(clippy::needless_range_loop)]
+fn generate_inner(spec: &DatasetSpec, svi: Option<&crate::surface::SviParams>) -> Result<Dataset> {
     validate(spec)?;
     let kinds: &[bool] = match spec.kinds {
         KindMix::CallsOnly => &[true],
@@ -609,16 +634,19 @@ pub fn generate(spec: &DatasetSpec) -> Result<Dataset> {
         });
     }
 
-    let rows: Vec<DatasetRow> = draws
-        .iter()
-        .map(|d| label(spec, d))
+    let rows: Vec<DatasetRow> = crate::batch::map(&draws, |d| label(spec, d, svi))
+        .into_iter()
         .collect::<Result<_>>()?;
     let invariants = check_invariants(&rows);
+    let label_model = if svi.is_some() {
+        "Black-Scholes-Merton, European, SVI-smile implied volatility, continuous dividend yield"
+    } else {
+        "Black-Scholes-Merton, European, closed form, continuous dividend yield"
+    };
     let metadata = DatasetMetadata {
         quantkit_version: env!("CARGO_PKG_VERSION").to_string(),
         spec: *spec,
-        label_model: "Black-Scholes-Merton, European, closed form, continuous dividend yield"
-            .to_string(),
+        label_model: label_model.to_string(),
         conventions: "vega per 1.00 volatility; rho per 1.00 rate; theta per year; \
                       prices in units of the spot currency"
             .to_string(),

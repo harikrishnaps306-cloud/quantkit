@@ -98,6 +98,65 @@ pub fn analytic(p: &OptionParams, kind: OptionType) -> Greeks {
     }
 }
 
+/// Second-order Black-Scholes-Merton Greeks.
+///
+/// Time-derivative signs follow `theta` (`d/dt = -d/dT`, i.e. sensitivity as
+/// calendar time advances toward expiry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SecondOrderGreeks {
+    /// `d Delta / d vol` (equals `d Vega / d spot`), per 1.00 of volatility.
+    pub vanna: f64,
+    /// `d Vega / d vol` (also called vomma), per 1.00^2 of volatility.
+    pub volga: f64,
+    /// `d Delta / d t = -d Delta / d T`, per year.
+    pub charm: f64,
+    /// `d Gamma / d spot`.
+    pub speed: f64,
+    /// `d Gamma / d t = -d Gamma / d T`, per year.
+    pub color: f64,
+}
+
+/// Closed-form second-order Black-Scholes-Merton Greeks.
+pub fn analytic_second_order(p: &OptionParams, kind: OptionType) -> SecondOrderGreeks {
+    let (d1, d2) = d1_d2(p);
+    let (s, _k, r, q, v, t) = (
+        p.spot(),
+        p.strike(),
+        p.rate(),
+        p.dividend_yield(),
+        p.volatility(),
+        p.expiry(),
+    );
+    let sqrt_t = t.sqrt();
+    let v_sqrt_t = v * sqrt_t;
+    let eq = libm::exp(-q * t);
+    let pdf_d1 = norm_pdf(d1);
+
+    let gamma = eq * pdf_d1 / (s * v_sqrt_t);
+    let vega = s * eq * pdf_d1 * sqrt_t;
+    let vanna = -eq * pdf_d1 * d2 / v;
+    let volga = vega * d1 * d2 / v;
+    let speed = -(gamma / s) * (d1 / v_sqrt_t + 1.0);
+
+    let drift_term = (2.0 * (r - q) * t - d2 * v_sqrt_t) / (2.0 * t * v_sqrt_t);
+    let charm_common = -eq * pdf_d1 * drift_term;
+    let charm = match kind {
+        OptionType::Call => q * eq * norm_cdf(d1) + charm_common,
+        OptionType::Put => -q * eq * norm_cdf(-d1) + charm_common,
+    };
+    let color = eq * pdf_d1 / (2.0 * s * t * v_sqrt_t)
+        * (2.0 * q * t + 1.0 + d1 * (2.0 * (r - q) * t - d2 * v_sqrt_t) / v_sqrt_t);
+
+    SecondOrderGreeks {
+        vanna,
+        volga,
+        charm,
+        speed,
+        color,
+    }
+}
+
 /// Bump sizes for [`numerical`].
 ///
 /// # Examples
@@ -680,5 +739,63 @@ mod tests {
         assert!((n.vega / a.vega - 1.0).abs() < 1e-5);
         assert!((n.rho / a.rho - 1.0).abs() < 1e-5);
         assert!((n.theta - a.theta).abs() < 1e-3 * a.theta.abs() + 1e-3);
+    }
+
+    #[test]
+    fn second_order_greeks_match_finite_differences() {
+        let p = params(105.0, 100.0, 0.04, 0.015, 0.25, 0.75);
+        for kind in [OptionType::Call, OptionType::Put] {
+            let g2 = analytic_second_order(&p, kind);
+            let ds = 1e-4;
+            let dv = 1e-5;
+            let dt = 1e-5;
+
+            let vanna_fd = (analytic(&p.with_vol(p.volatility() + dv).unwrap(), kind).delta
+                - analytic(&p.with_vol(p.volatility() - dv).unwrap(), kind).delta)
+                / (2.0 * dv);
+            let volga_fd = (analytic(&p.with_vol(p.volatility() + dv).unwrap(), kind).vega
+                - analytic(&p.with_vol(p.volatility() - dv).unwrap(), kind).vega)
+                / (2.0 * dv);
+            let charm_fd = -(analytic(&p.with_expiry(p.expiry() + dt).unwrap(), kind).delta
+                - analytic(&p.with_expiry(p.expiry() - dt).unwrap(), kind).delta)
+                / (2.0 * dt);
+            let speed_fd = (analytic(&p.with_spot(p.spot() + ds).unwrap(), kind).gamma
+                - analytic(&p.with_spot(p.spot() - ds).unwrap(), kind).gamma)
+                / (2.0 * ds);
+            let color_fd = -(analytic(&p.with_expiry(p.expiry() + dt).unwrap(), kind).gamma
+                - analytic(&p.with_expiry(p.expiry() - dt).unwrap(), kind).gamma)
+                / (2.0 * dt);
+
+            assert!(
+                (g2.vanna - vanna_fd).abs() < 1e-6,
+                "vanna: {} vs {}",
+                g2.vanna,
+                vanna_fd
+            );
+            assert!(
+                (g2.volga - volga_fd).abs() < 1e-4,
+                "volga: {} vs {}",
+                g2.volga,
+                volga_fd
+            );
+            assert!(
+                (g2.charm - charm_fd).abs() < 1e-6,
+                "charm: {} vs {}",
+                g2.charm,
+                charm_fd
+            );
+            assert!(
+                (g2.speed - speed_fd).abs() < 1e-6,
+                "speed: {} vs {}",
+                g2.speed,
+                speed_fd
+            );
+            assert!(
+                (g2.color - color_fd).abs() < 1e-6,
+                "color: {} vs {}",
+                g2.color,
+                color_fd
+            );
+        }
     }
 }

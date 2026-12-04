@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `bachelier`, `basket`, `black76`, `exotics`, `gex` modules: normal-model (Bachelier) pricing/Greeks/implied vol including negative strikes and forwards; multi-asset basket pricing via Levy moment matching and Cholesky Monte Carlo; Black-76 pricing/Greeks/implied vol for forwards and futures; analytical Reiner-Rubinstein barrier and geometric/arithmetic Asian option pricing; chain-level dealer gamma/vanna/charm exposure with walls and gamma flip.
+- `greeks::analytic_second_order` / `SecondOrderGreeks`: closed-form vanna, volga, charm, speed, color.
+- `risk::backtest_var` / `VarBacktestReport`: out-of-sample VaR/ES backtesting with Kupiec POF and Christoffersen independence / conditional coverage tests (exact chi-squared survival functions).
+- `mc`: `Rng::jump` / `long_jump` / `jumped` for independent RNG sub-streams.
+- `dataset::generate_with_svi`: SVI-smile-consistent synthetic dataset generation.
+- Python bindings and `.pyi` stub for all of the above; `python/quantkit/export.py`, `polars_ext.py` helpers.
+
+### Changed
+- `implied_vol`: the log-domain solver now takes Halley's-method steps (falling back to Newton, then geometric bisection, when a step leaves the bracket), converging in fewer iterations than the previous Newton-only solver. Public signatures are unchanged.
+
 ### Fixed
 - Numerical Greeks now propagate pricer errors instead of treating them as parameter boundaries and silently switching stencils.
 - Extreme CRR trees use log-domain rollback instead of silently losing terminal stock nodes to underflow. Non-finite results are errors.

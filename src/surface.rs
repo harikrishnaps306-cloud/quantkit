@@ -35,6 +35,16 @@ use crate::implied_vol;
 use crate::linalg::{nelder_mead, solve3};
 use crate::option::{OptionParams, OptionType};
 
+/// Smile dynamics assumption used by [`VolSurface::surface_greeks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SurfaceSmileConvention {
+    /// Implied volatility at a fixed strike stays constant when spot moves.
+    StickyStrike,
+    /// Implied volatility at a fixed log-forward moneyness stays constant when spot moves.
+    StickyDelta,
+}
+
 /// One smile: volatilities at increasing strikes for a single expiry.
 ///
 /// # Examples
@@ -411,6 +421,12 @@ impl VolSurface {
         check_positive("expiry", expiry)?;
         let k = strike.ln() - self.spot.ln() - (self.rate - self.dividend_yield) * expiry;
         check_finite("log_moneyness", k)?;
+        self.vol_at_log_moneyness(k, expiry)
+    }
+
+    fn vol_at_log_moneyness(&self, k: f64, expiry: f64) -> Result<f64> {
+        check_positive("expiry", expiry)?;
+        check_finite("log_moneyness", k)?;
         let first = &self.smiles[0];
         let last = &self.smiles[self.smiles.len() - 1];
         if expiry <= first.expiry {
@@ -427,6 +443,107 @@ impl VolSurface {
         );
         let f = (expiry - a.expiry) / (b.expiry - a.expiry);
         Ok(((wa + f * (wb - wa)) / expiry).sqrt())
+    }
+
+    /// Dupire local volatility at `(strike, expiry)` derived from total variance
+    /// `w(k, T) = sigma(k, T)^2 * T` in log-forward coordinates `k = ln(K / F(T))`:
+    ///
+    /// `sigma_loc^2(k, T) = (dw/dT) / g(k)`,
+    ///
+    /// where `g(k)` is Gatheral's butterfly density factor.
+    ///
+    /// # Errors
+    ///
+    /// * [`QuantError::InvalidInput`] / [`QuantError::NonFinite`] for invalid
+    ///   `strike` or `expiry`, or if local variance is non-positive due to
+    ///   calendar (`dw/dT <= 0`) or butterfly (`g <= 0`) arbitrage.
+    pub fn local_vol(&self, strike: f64, expiry: f64) -> Result<f64> {
+        check_positive("strike", strike)?;
+        check_positive("expiry", expiry)?;
+        let k = strike.ln() - self.spot.ln() - (self.rate - self.dividend_yield) * expiry;
+        check_finite("log_moneyness", k)?;
+
+        let dk = 1e-4;
+        let dt = (expiry * 1e-4).clamp(1e-6, 1e-3).min(expiry * 0.5);
+
+        let w = |kk: f64, tt: f64| -> Result<f64> {
+            let v = self.vol_at_log_moneyness(kk, tt)?;
+            Ok(v * v * tt)
+        };
+        let w0 = w(k, expiry)?;
+        if w0 <= 0.0 {
+            return Err(QuantError::InvalidInput {
+                name: "total_variance",
+                reason: "must be strictly positive for local volatility",
+            });
+        }
+        let w_kp = w(k + dk, expiry)?;
+        let w_km = w(k - dk, expiry)?;
+        let w_tp = w(k, expiry + dt)?;
+        let w_tm = w(k, expiry - dt)?;
+
+        let dw_dk = (w_kp - w_km) / (2.0 * dk);
+        let d2w_dk2 = (w_kp - 2.0 * w0 + w_km) / (dk * dk);
+        let dw_dt = (w_tp - w_tm) / (2.0 * dt);
+
+        let term1 = 1.0 - 0.5 * k * dw_dk / w0;
+        let g = term1 * term1 - 0.25 * dw_dk * dw_dk * (1.0 / w0 + 0.25) + 0.5 * d2w_dk2;
+        if !(dw_dt > 0.0 && dw_dt.is_finite()) {
+            return Err(QuantError::InvalidInput {
+                name: "dw_dt",
+                reason: "calendar arbitrage (non-positive total-variance time slope)",
+            });
+        }
+        if !(g > 0.0 && g.is_finite()) {
+            return Err(QuantError::InvalidInput {
+                name: "butterfly_g",
+                reason: "butterfly arbitrage (non-positive implied density)",
+            });
+        }
+        let lv = (dw_dt / g).sqrt();
+        check_finite("local_vol", lv)?;
+        Ok(lv)
+    }
+
+    /// Smile-aware Greeks at `(strike, expiry)` under `StickyStrike` or
+    /// `StickyDelta` (sticky log-forward moneyness).
+    ///
+    /// Under `StickyStrike`, implied volatility stays fixed at `surface.vol(K, T)`
+    /// as spot moves. Under `StickyDelta`, bumping spot `S -> S'` shifts the
+    /// lookup strike to `K * S / S'` so log-moneyness stays fixed, capturing
+    /// smile-slope delta and gamma (`Delta_BS + Vega * dsigma/dS`).
+    pub fn surface_greeks(
+        &self,
+        strike: f64,
+        expiry: f64,
+        kind: crate::option::OptionType,
+        convention: SurfaceSmileConvention,
+    ) -> Result<crate::greeks::Greeks> {
+        let base_vol = self.vol(strike, expiry)?;
+        let base_params = crate::option::OptionParams::builder()
+            .spot(self.spot)
+            .strike(strike)
+            .rate(self.rate)
+            .dividend_yield(self.dividend_yield)
+            .volatility(base_vol)
+            .expiry(expiry)
+            .build()?;
+
+        crate::greeks::numerical(
+            &base_params,
+            |p| {
+                let lookup_strike = match convention {
+                    SurfaceSmileConvention::StickyStrike => p.strike(),
+                    SurfaceSmileConvention::StickyDelta => p.strike() * (self.spot / p.spot()),
+                };
+                let surface_vol = self.vol(lookup_strike, p.expiry())?;
+                let vol = (surface_vol + (p.volatility() - base_vol))
+                    .clamp(crate::limits::MIN_VOL, crate::limits::MAX_VOL);
+                let shifted = p.with_vol(vol)?;
+                Ok(crate::bsm::price(&shifted, kind))
+            },
+            crate::greeks::Bumps::default(),
+        )
     }
 
     /// Looks for static arbitrage in the quoted nodes.
@@ -830,6 +947,26 @@ impl SviParams {
             self.total_variance(k) > 0.0 && self.butterfly_g(k) >= 0.0
         })
     }
+
+    /// Dupire local volatility at log-moneyness `k` given the calendar slope
+    /// `dw_dt = d w(k, T) / dT > 0`: `sigma_loc = sqrt(dw_dt / butterfly_g(k))`.
+    ///
+    /// # Errors
+    ///
+    /// * [`QuantError::InvalidInput`] / [`QuantError::NonFinite`] if `k` or
+    ///   `dw_dt` is invalid, `dw_dt <= 0`, or `butterfly_g(k) <= 0`.
+    pub fn local_vol(&self, k: f64, dw_dt: f64) -> Result<f64> {
+        check_finite("k", k)?;
+        check_positive("dw_dt", dw_dt)?;
+        let g = self.butterfly_g(k);
+        if !(g > 0.0 && g.is_finite()) {
+            return Err(QuantError::InvalidInput {
+                name: "butterfly_g",
+                reason: "non-positive butterfly density (arbitrage); local variance undefined",
+            });
+        }
+        Ok((dw_dt / g).sqrt())
+    }
 }
 
 /// Result of [`fit_svi`].
@@ -873,6 +1010,47 @@ pub struct SviFit {
 /// * [`QuantError::NoConvergence`] if no admissible parameters were found
 ///   (for example, perfectly flat data has no unique SVI representation).
 pub fn fit_svi(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
+    fit_svi_inner(ks, ws, false)
+}
+
+/// Arbitrage-free raw SVI fit that enforces Gatheral-Jacquier butterfly
+/// non-negativity (`g(k) >= 0`) and Lee's wing slope bound (`b * (1 + |rho|) < 4`)
+/// across the fitted log-moneyness domain.
+///
+/// If the unconstrained quasi-explicit fit is already butterfly-free on
+/// `[min(ks) - 0.5, max(ks) + 0.5]`, it is returned directly. Otherwise a
+/// penalized Nelder-Mead search finds the closest butterfly-free SVI smile.
+///
+/// # Errors
+///
+/// * [`QuantError::InvalidInput`] / [`QuantError::NonFinite`] for invalid inputs.
+/// * [`QuantError::NoConvergence`] if no butterfly-free SVI fit is found.
+pub fn fit_svi_arbitrage_free(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
+    let k_min = ks.iter().copied().fold(f64::INFINITY, f64::min).min(-0.5) - 0.5;
+    let k_max = ks
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        .max(0.5)
+        + 0.5;
+    if let Ok(fit) = fit_svi_inner(ks, ws, false) {
+        if fit.params.b * (1.0 + fit.params.rho.abs()) < 4.0
+            && fit.params.is_butterfly_free(k_min, k_max, 200)
+        {
+            return Ok(fit);
+        }
+    }
+    let fit = fit_svi_inner(ks, ws, true)?;
+    if !fit.params.is_butterfly_free(k_min, k_max, 200) {
+        return Err(QuantError::NoConvergence {
+            iterations: 4000,
+            residual: fit.max_abs_residual,
+        });
+    }
+    Ok(fit)
+}
+
+fn fit_svi_inner(ks: &[f64], ws: &[f64], enforce_butterfly: bool) -> Result<SviFit> {
     if ks.len() != ws.len() {
         return Err(QuantError::InvalidInput {
             name: "ws",
@@ -895,10 +1073,21 @@ pub fn fit_svi(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
         });
     }
 
+    let k_min = ks.iter().copied().fold(f64::INFINITY, f64::min).min(-0.5) - 0.5;
+    let k_max = ks
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        .max(0.5)
+        + 0.5;
+
     // Solves for (a, d = b*sigma*rho, c = b*sigma) at fixed (m, sigma).
     // Returns the coefficients, the sum of squared errors and a constraint
     // violation measure (0 when admissible).
     let linear = |m: f64, sigma: f64| -> Option<([f64; 3], f64, f64)> {
+        if !(sigma.is_finite() && sigma > if enforce_butterfly { 1e-3 } else { 1e-8 }) {
+            return None;
+        }
         let mut ata = [[0.0; 3]; 3];
         let mut atw = [0.0; 3];
         for (&k, &w) in ks.iter().zip(ws) {
@@ -911,7 +1100,63 @@ pub fn fit_svi(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
                 }
             }
         }
-        let [a, d, c] = solve3(ata, atw)?;
+        let [mut a, mut d, mut c] = solve3(ata, atw)?;
+        let mut violation = (-c).max(0.0)
+            + (d.abs() - c).max(0.0)
+            + (-(a + (c * c - d * d).max(0.0).sqrt())).max(0.0);
+        if enforce_butterfly && c > 0.0 {
+            if d.abs() >= c {
+                d = d.signum() * 0.999_999 * c;
+            }
+            let admissible = |aa: f64, dd: f64, cc: f64| -> bool {
+                let b = cc / sigma;
+                let rho = (dd / cc).clamp(-0.999_999_999, 0.999_999_999);
+                if b * (1.0 + rho.abs()) >= 3.99 {
+                    return false;
+                }
+                if let Ok(cand) = SviParams::new(aa, b, rho, m, sigma) {
+                    cand.is_butterfly_free(k_min, k_max, 200)
+                        && [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0].iter().all(|&s| {
+                            let k = (m + s * sigma).clamp(k_min, k_max);
+                            cand.total_variance(k) > 0.0 && cand.butterfly_g(k) >= 0.0
+                        })
+                } else {
+                    false
+                }
+            };
+            if violation > 0.0 || !admissible(a, d, c) {
+                let n_pts = ks.len() as f64;
+                let mean_w = (ws.iter().sum::<f64>() / n_pts).max(1e-8);
+                let mut mean_basis = 0.0;
+                for &k in ks {
+                    let y = (k - m) / sigma;
+                    mean_basis += d * y + c * (y * y + 1.0).sqrt();
+                }
+                mean_basis /= n_pts;
+                let max_scale = (3.98 * sigma / (c + d.abs())).min(1.0);
+                let mut lo = 0.0_f64;
+                let mut hi = max_scale;
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    let dd = mid * d;
+                    let cc = mid * c;
+                    let aa = (mean_w - mid * mean_basis).max(1e-8);
+                    if admissible(aa, dd, cc) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo > 0.0 {
+                    d *= lo;
+                    c *= lo;
+                    a = (mean_w - lo * mean_basis).max(1e-8);
+                    violation = 0.0;
+                } else {
+                    violation += 1.0;
+                }
+            }
+        }
         let sse: f64 = ks
             .iter()
             .zip(ws)
@@ -920,9 +1165,6 @@ pub fn fit_svi(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
                 (a + d * y + c * (y * y + 1.0).sqrt() - w).powi(2)
             })
             .sum();
-        let violation = (-c).max(0.0)
-            + (d.abs() - c).max(0.0)
-            + (-(a + (c * c - d * d).max(0.0).sqrt())).max(0.0);
         Some(([a, d, c], sse, violation))
     };
     let objective = |p: &[f64; 2]| -> f64 {
@@ -985,6 +1227,449 @@ pub fn fit_svi(ks: &[f64], ws: &[f64]) -> Result<SviFit> {
     Ok(SviFit {
         params,
         rmse: (sse / ks.len() as f64).sqrt(),
+        max_abs_residual,
+    })
+}
+
+/// Hagan (2002) SABR stochastic-volatility smile parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SabrParams {
+    /// Initial volatility level (`> 0`).
+    pub alpha: f64,
+    /// CEV exponent in `[0, 1]` (`0` = normal-like, `1` = lognormal).
+    pub beta: f64,
+    /// Correlation between forward and volatility in `(-1, 1)`.
+    pub rho: f64,
+    /// Vol-of-vol (`>= 0`).
+    pub nu: f64,
+}
+
+impl SabrParams {
+    /// Validates and constructs SABR parameters.
+    pub fn new(alpha: f64, beta: f64, rho: f64, nu: f64) -> Result<Self> {
+        for (n, v) in [("alpha", alpha), ("beta", beta), ("rho", rho), ("nu", nu)] {
+            check_finite(n, v)?;
+        }
+        check_positive("alpha", alpha)?;
+        if !(0.0..=1.0).contains(&beta) {
+            return Err(QuantError::InvalidInput {
+                name: "beta",
+                reason: "must lie in [0, 1]",
+            });
+        }
+        if rho.abs() >= 1.0 {
+            return Err(QuantError::InvalidInput {
+                name: "rho",
+                reason: "must lie strictly between -1 and 1",
+            });
+        }
+        if nu < 0.0 {
+            return Err(QuantError::InvalidInput {
+                name: "nu",
+                reason: "must be non-negative",
+            });
+        }
+        Ok(Self {
+            alpha,
+            beta,
+            rho,
+            nu,
+        })
+    }
+
+    /// Hagan (2002) lognormal implied volatility at `(forward, strike, expiry)`.
+    pub fn implied_vol(&self, forward: f64, strike: f64, expiry: f64) -> Result<f64> {
+        check_positive("forward", forward)?;
+        check_positive("strike", strike)?;
+        check_positive("expiry", expiry)?;
+
+        let one_minus_beta = 1.0 - self.beta;
+        let fk = forward * strike;
+        let fk_pow = fk.powf(0.5 * one_minus_beta);
+        let log_fk = (forward / strike).ln();
+
+        let term1_corr = (one_minus_beta * one_minus_beta / 24.0)
+            * (self.alpha * self.alpha / (fk_pow * fk_pow))
+            + 0.25 * (self.rho * self.beta * self.nu * self.alpha) / fk_pow
+            + ((2.0 - 3.0 * self.rho * self.rho) / 24.0) * self.nu * self.nu;
+
+        let base = if log_fk.abs() < 1e-7 {
+            self.alpha / forward.powf(one_minus_beta)
+        } else {
+            let log2 = log_fk * log_fk;
+            let denom = fk_pow
+                * (1.0
+                    + (one_minus_beta * one_minus_beta / 24.0) * log2
+                    + (one_minus_beta.powi(4) / 1920.0) * log2 * log2);
+            let z = (self.nu / self.alpha) * fk_pow * log_fk;
+            let z_over_xz = if z.abs() < 1e-6 {
+                1.0 - 0.5 * self.rho * z + ((2.0 - 3.0 * self.rho * self.rho) / 12.0) * z * z
+            } else {
+                let rad = (1.0 - 2.0 * self.rho * z + z * z).max(0.0).sqrt();
+                let x_z = ((rad + z - self.rho) / (1.0 - self.rho)).ln();
+                z / x_z
+            };
+            (self.alpha / denom) * z_over_xz
+        };
+
+        let vol = base * (1.0 + term1_corr * expiry);
+        check_finite("sabr_vol", vol)?;
+        if vol <= 0.0 {
+            return Err(QuantError::InvalidInput {
+                name: "sabr_vol",
+                reason: "SABR expansion produced non-positive volatility",
+            });
+        }
+        Ok(vol)
+    }
+}
+
+/// Result of [`fit_sabr`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SabrFit {
+    /// Fitted SABR parameters.
+    pub params: SabrParams,
+    /// Root-mean-square error in implied volatility.
+    pub rmse: f64,
+    /// Maximum absolute implied-volatility residual.
+    pub max_abs_residual: f64,
+}
+
+/// Calibrates SABR `(alpha, rho, nu)` at fixed `beta` to a single expiry smile.
+pub fn fit_sabr(
+    forward: f64,
+    expiry: f64,
+    strikes: &[f64],
+    vols: &[f64],
+    beta: f64,
+) -> Result<SabrFit> {
+    check_positive("forward", forward)?;
+    check_positive("expiry", expiry)?;
+    if !(0.0..=1.0).contains(&beta) || !beta.is_finite() {
+        return Err(QuantError::InvalidInput {
+            name: "beta",
+            reason: "must lie in [0, 1]",
+        });
+    }
+    if strikes.len() != vols.len() || strikes.len() < 3 {
+        return Err(QuantError::InvalidInput {
+            name: "strikes",
+            reason: "must match vols length and have at least 3 points",
+        });
+    }
+    for (&k, &v) in strikes.iter().zip(vols) {
+        check_positive("strike", k)?;
+        check_positive("vol", v)?;
+    }
+
+    let atm_vol = vols
+        .iter()
+        .zip(strikes)
+        .min_by(|a, b| (a.1 - forward).abs().total_cmp(&(b.1 - forward).abs()))
+        .map(|(v, _)| *v)
+        .unwrap_or(0.2);
+    let alpha0 = (atm_vol * forward.powf(1.0 - beta)).max(1e-4);
+
+    let decode = |p: &[f64; 3]| -> Option<SabrParams> {
+        let alpha = p[0].exp();
+        let rho = p[1].tanh().clamp(-0.999, 0.999);
+        let nu = p[2].exp();
+        SabrParams::new(alpha, beta, rho, nu).ok()
+    };
+
+    let objective = |p: &[f64; 3]| -> f64 {
+        let Some(sabr) = decode(p) else {
+            return 1e10;
+        };
+        let mut sse = 0.0;
+        for (&k, &v) in strikes.iter().zip(vols) {
+            match sabr.implied_vol(forward, k, expiry) {
+                Ok(model) => {
+                    let d = model - v;
+                    sse += d * d;
+                }
+                Err(_) => return 1e10,
+            }
+        }
+        sse
+    };
+
+    let mut best: Option<([f64; 3], f64)> = None;
+    for &rho0 in &[-0.4_f64, 0.0, 0.4] {
+        for &nu0 in &[0.2_f64, 0.6] {
+            let start = [alpha0.ln(), rho0.atanh(), nu0.ln()];
+            let (x, f) = nelder_mead(objective, start, 0.25, 3000);
+            if best.map_or(true, |b| f < b.1) {
+                best = Some((x, f));
+            }
+        }
+    }
+
+    let (x, sse) = best.expect("at least one start");
+    let params = decode(&x).ok_or(QuantError::NoConvergence {
+        iterations: 3000,
+        residual: f64::INFINITY,
+    })?;
+    let max_abs_residual = strikes
+        .iter()
+        .zip(vols)
+        .map(|(&k, &v)| {
+            params
+                .implied_vol(forward, k, expiry)
+                .map(|m| (m - v).abs())
+                .unwrap_or(f64::INFINITY)
+        })
+        .fold(0.0_f64, f64::max);
+    if !max_abs_residual.is_finite() {
+        return Err(QuantError::NoConvergence {
+            iterations: 3000,
+            residual: f64::INFINITY,
+        });
+    }
+    Ok(SabrFit {
+        params,
+        rmse: (sse / strikes.len() as f64).sqrt(),
+        max_abs_residual,
+    })
+}
+
+/// Gatheral-Jacquier (2014) power-law SSVI surface parameters.
+///
+/// Uses `phi(theta) = eta / (theta^gamma * (1 + theta)^(1 - gamma))`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SsviParams {
+    /// Skew correlation in `(-1, 1)`.
+    pub rho: f64,
+    /// Power-law scale `> 0`.
+    pub eta: f64,
+    /// Power-law exponent in `(0, 0.5]`.
+    pub gamma: f64,
+    /// Strictly increasing expiries.
+    pub expiries: Vec<f64>,
+    /// Non-decreasing ATM total variances `theta_t` matching `expiries`.
+    pub thetas: Vec<f64>,
+}
+
+impl SsviParams {
+    /// Evaluates `phi(theta)` for ATM total variance `theta > 0`.
+    pub fn phi(&self, theta: f64) -> f64 {
+        self.eta / (theta.powf(self.gamma) * (1.0 + theta).powf(1.0 - self.gamma))
+    }
+
+    /// SSVI total variance `w(k, theta)` at log-moneyness `k` and ATM total variance `theta`.
+    pub fn total_variance_at_theta(&self, k: f64, theta: f64) -> f64 {
+        let p = self.phi(theta);
+        let pk = p * k;
+        0.5 * theta
+            * (1.0 + self.rho * pk + ((pk + self.rho).powi(2) + (1.0 - self.rho * self.rho)).sqrt())
+    }
+
+    /// Interpolates ATM total variance `theta(T)` linearly in `T` (flat vol outside).
+    pub fn theta_at(&self, expiry: f64) -> Result<f64> {
+        check_positive("expiry", expiry)?;
+        let n = self.expiries.len();
+        if expiry <= self.expiries[0] {
+            return Ok(self.thetas[0] * (expiry / self.expiries[0]));
+        }
+        if expiry >= self.expiries[n - 1] {
+            return Ok(self.thetas[n - 1] * (expiry / self.expiries[n - 1]));
+        }
+        let hi = self.expiries.partition_point(|&t| t <= expiry);
+        let (t0, t1) = (self.expiries[hi - 1], self.expiries[hi]);
+        let (th0, th1) = (self.thetas[hi - 1], self.thetas[hi]);
+        let f = (expiry - t0) / (t1 - t0);
+        Ok(th0 + f * (th1 - th0))
+    }
+
+    /// Implied volatility at log-moneyness `k` and `expiry`.
+    pub fn vol(&self, k: f64, expiry: f64) -> Result<f64> {
+        check_finite("k", k)?;
+        let theta = self.theta_at(expiry)?;
+        let w = self.total_variance_at_theta(k, theta);
+        Ok((w / expiry).sqrt())
+    }
+
+    /// Analytical Dupire local volatility at `(k, expiry)` on the smooth SSVI surface.
+    pub fn local_vol(&self, k: f64, expiry: f64) -> Result<f64> {
+        check_finite("k", k)?;
+        let theta = self.theta_at(expiry)?;
+        if theta <= 0.0 {
+            return Err(QuantError::InvalidInput {
+                name: "theta",
+                reason: "must be strictly positive",
+            });
+        }
+        let dt = (expiry * 1e-4).clamp(1e-6, 1e-3).min(expiry * 0.5);
+        let dtheta_dt = (self.theta_at(expiry + dt)? - self.theta_at(expiry - dt)?) / (2.0 * dt);
+
+        let p = self.phi(theta);
+        let dphi_dtheta = -p * (self.gamma / theta + (1.0 - self.gamma) / (1.0 + theta));
+        let pk = p * k;
+        let r = ((pk + self.rho).powi(2) + (1.0 - self.rho * self.rho)).sqrt();
+
+        let w = 0.5 * theta * (1.0 + self.rho * pk + r);
+        let dw_dk = 0.5 * theta * p * (self.rho + (pk + self.rho) / r);
+        let d2w_dk2 = 0.5 * theta * p * p * (1.0 - self.rho * self.rho) / (r * r * r);
+        let dw_dtheta =
+            w / theta + 0.5 * theta * k * dphi_dtheta * (self.rho + (pk + self.rho) / r);
+        let dw_dt = dw_dtheta * dtheta_dt;
+
+        let term1 = 1.0 - 0.5 * k * dw_dk / w;
+        let g = term1 * term1 - 0.25 * dw_dk * dw_dk * (1.0 / w + 0.25) + 0.5 * d2w_dk2;
+        if !(dw_dt > 0.0 && dw_dt.is_finite()) {
+            return Err(QuantError::InvalidInput {
+                name: "dw_dt",
+                reason: "calendar arbitrage (non-positive total-variance time slope)",
+            });
+        }
+        if !(g > 0.0 && g.is_finite()) {
+            return Err(QuantError::InvalidInput {
+                name: "butterfly_g",
+                reason: "butterfly arbitrage (non-positive implied density)",
+            });
+        }
+        Ok((dw_dt / g).sqrt())
+    }
+
+    /// Gatheral-Jacquier sufficient condition for global calendar + butterfly
+    /// arbitrage-freeness: `thetas` non-decreasing, `0 < gamma <= 0.5`, and
+    /// `eta * (1 + |rho|) <= 2`.
+    pub fn is_arbitrage_free(&self) -> bool {
+        self.rho.abs() < 1.0
+            && self.eta > 0.0
+            && self.gamma > 0.0
+            && self.gamma <= 0.5
+            && self.eta * (1.0 + self.rho.abs()) <= 2.0
+            && !self.thetas.is_empty()
+            && self.thetas.iter().all(|&th| th > 0.0 && th.is_finite())
+            && self.thetas.windows(2).all(|w| w[1] >= w[0])
+    }
+}
+
+/// Result of [`fit_ssvi_arbitrage_free`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SsviFit {
+    /// Fitted arbitrage-free SSVI surface.
+    pub params: SsviParams,
+    /// Root-mean-square error in total variance across all slices.
+    pub rmse: f64,
+    /// Maximum absolute total-variance residual across all points.
+    pub max_abs_residual: f64,
+}
+
+/// Jointly calibrates an arbitrage-free power-law SSVI surface across multiple
+/// expiries, enforcing Gatheral-Jacquier calendar and butterfly conditions.
+pub fn fit_ssvi_arbitrage_free(
+    expiries: &[f64],
+    ks_per_slice: &[&[f64]],
+    ws_per_slice: &[&[f64]],
+) -> Result<SsviFit> {
+    if expiries.is_empty()
+        || expiries.len() != ks_per_slice.len()
+        || expiries.len() != ws_per_slice.len()
+    {
+        return Err(QuantError::InvalidInput {
+            name: "expiries",
+            reason: "must be non-empty and match slice counts",
+        });
+    }
+    if expiries.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(QuantError::InvalidInput {
+            name: "expiries",
+            reason: "must be strictly increasing",
+        });
+    }
+    for &t in expiries {
+        check_positive("expiry", t)?;
+    }
+
+    let mut thetas = Vec::with_capacity(expiries.len());
+    let mut total_pts = 0usize;
+    for (ks, ws) in ks_per_slice.iter().zip(ws_per_slice) {
+        if ks.len() != ws.len() || ks.is_empty() {
+            return Err(QuantError::InvalidInput {
+                name: "slice",
+                reason: "ks and ws must be non-empty and equal length",
+            });
+        }
+        for (&k, &w) in ks.iter().zip(*ws) {
+            check_finite("k", k)?;
+            check_positive("w", w)?;
+        }
+        // Estimate ATM total variance by linear interpolation around k=0 (or nearest).
+        let mut pairs: Vec<(f64, f64)> = ks.iter().copied().zip(ws.iter().copied()).collect();
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let atm_w = if pairs[0].0 >= 0.0 {
+            pairs[0].1
+        } else if pairs[pairs.len() - 1].0 <= 0.0 {
+            pairs[pairs.len() - 1].1
+        } else {
+            let hi = pairs.partition_point(|p| p.0 < 0.0);
+            let (k0, w0) = pairs[hi - 1];
+            let (k1, w1) = pairs[hi];
+            w0 + ((0.0 - k0) / (k1 - k0)) * (w1 - w0)
+        };
+        let prev = thetas.last().copied().unwrap_or(0.0);
+        thetas.push(atm_w.max(prev));
+        total_pts += ks.len();
+    }
+
+    let sigmoid = |x: f64| -> f64 { 1.0 / (1.0 + (-x).exp()) };
+    let decode = |p: &[f64; 3]| -> SsviParams {
+        let rho = p[0].tanh().clamp(-0.999, 0.999);
+        let eta_max = 1.999 / (1.0 + rho.abs());
+        let eta = (eta_max * sigmoid(p[1])).max(1e-6);
+        let gamma = (0.5 * sigmoid(p[2])).clamp(1e-4, 0.5);
+        SsviParams {
+            rho,
+            eta,
+            gamma,
+            expiries: expiries.to_vec(),
+            thetas: thetas.clone(),
+        }
+    };
+
+    let objective = |p: &[f64; 3]| -> f64 {
+        let ssvi = decode(p);
+        let mut sse = 0.0;
+        for (i, (ks, ws)) in ks_per_slice.iter().zip(ws_per_slice).enumerate() {
+            let th = ssvi.thetas[i];
+            for (&k, &w) in ks.iter().zip(*ws) {
+                let d = ssvi.total_variance_at_theta(k, th) - w;
+                sse += d * d;
+            }
+        }
+        sse
+    };
+
+    let mut best: Option<([f64; 3], f64)> = None;
+    for &rho0 in &[-0.5_f64, 0.0, 0.3] {
+        for &g0 in &[0.2_f64, 0.4] {
+            let start = [rho0.atanh(), 0.0, ((g0 / 0.5) / (1.0 - g0 / 0.5)).ln()];
+            let (x, f) = nelder_mead(objective, start, 0.4, 3000);
+            if best.map_or(true, |b| f < b.1) {
+                best = Some((x, f));
+            }
+        }
+    }
+
+    let (x, sse) = best.expect("at least one start");
+    let params = decode(&x);
+    let mut max_abs_residual = 0.0_f64;
+    for (i, (ks, ws)) in ks_per_slice.iter().zip(ws_per_slice).enumerate() {
+        let th = params.thetas[i];
+        for (&k, &w) in ks.iter().zip(*ws) {
+            max_abs_residual =
+                max_abs_residual.max((params.total_variance_at_theta(k, th) - w).abs());
+        }
+    }
+    Ok(SsviFit {
+        params,
+        rmse: (sse / total_pts as f64).sqrt(),
         max_abs_residual,
     })
 }
@@ -1295,5 +1980,121 @@ mod tests {
         assert!(fit_svi(&ks5, &[0.1; 4]).is_err());
         assert!(fit_svi(&ks5, &[0.1, 0.1, f64::NAN, 0.1, 0.1]).is_err());
         assert!(fit_svi(&ks5, &[0.1, -0.1, 0.1, 0.1, 0.1]).is_err());
+    }
+
+    #[test]
+    fn flat_surface_local_vol_matches_implied_vol() {
+        let s = VolSurface::new(
+            100.0,
+            0.03,
+            0.01,
+            vec![
+                slice(0.25, &[80.0, 100.0, 120.0], &[0.22; 3]),
+                slice(1.00, &[80.0, 100.0, 120.0], &[0.22; 3]),
+            ],
+        )
+        .unwrap();
+        let lv = s.local_vol(100.0, 0.5).unwrap();
+        assert!((lv - 0.22).abs() < 1e-10, "lv = {lv}");
+    }
+
+    #[test]
+    fn surface_greeks_sticky_delta_captures_smile_slope() {
+        // Negative skew: vol decreases with strike (increases when spot rises under sticky-delta
+        // wait: at fixed strike K, when S rises, K/S falls, so sticky-delta vol *increases* ->
+        // sticky-delta call delta > sticky-strike call delta!).
+        let s = VolSurface::new(
+            100.0,
+            0.0,
+            0.0,
+            vec![slice(
+                1.0,
+                &[80.0, 90.0, 100.0, 110.0, 120.0],
+                &[0.30, 0.25, 0.20, 0.16, 0.14],
+            )],
+        )
+        .unwrap();
+        let gs = s
+            .surface_greeks(
+                100.0,
+                1.0,
+                OptionType::Call,
+                SurfaceSmileConvention::StickyStrike,
+            )
+            .unwrap();
+        let gd = s
+            .surface_greeks(
+                100.0,
+                1.0,
+                OptionType::Call,
+                SurfaceSmileConvention::StickyDelta,
+            )
+            .unwrap();
+        // With negative skew (d vol / d K < 0), d(K/S)/dS < 0 so sticky-delta has d vol / d S > 0,
+        // meaning sticky-delta call delta > sticky-strike call delta.
+        assert!(
+            gd.delta > gs.delta + 0.01,
+            "gd.delta={}, gs.delta={}",
+            gd.delta,
+            gs.delta
+        );
+        assert!((gs.vega - gd.vega).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arbitrage_free_svi_fit_enforces_butterfly_non_negativity() {
+        // Construct a smile with a sharp local dip that tempts unconstrained SVI into butterfly arb,
+        // and verify fit_svi_arbitrage_free yields a butterfly-free slice.
+        let ks = [-0.5, -0.3, -0.1, 0.0, 0.1, 0.3, 0.5];
+        let ws = [0.18, 0.08, 0.025, 0.020, 0.026, 0.09, 0.20];
+        let fit = fit_svi_arbitrage_free(&ks, &ws).unwrap();
+        assert!(fit.params.is_butterfly_free(-1.0, 1.0, 200));
+        let lv = fit.params.local_vol(0.0, 0.04).unwrap();
+        assert!(lv > 0.0 && lv.is_finite());
+    }
+
+    #[test]
+    fn sabr_fit_recovers_smile() {
+        let truth = SabrParams::new(0.25, 0.5, -0.35, 0.45).unwrap();
+        let f = 100.0;
+        let t = 1.0;
+        let strikes = [75.0, 85.0, 95.0, 100.0, 105.0, 115.0, 125.0];
+        let vols: Vec<f64> = strikes
+            .iter()
+            .map(|&k| truth.implied_vol(f, k, t).unwrap())
+            .collect();
+        let fit = fit_sabr(f, t, &strikes, &vols, 0.5).unwrap();
+        assert!(fit.rmse < 1e-5, "sabr rmse = {}", fit.rmse);
+    }
+
+    #[test]
+    fn ssvi_fit_is_globally_arbitrage_free_and_recovers_surface() {
+        let truth = SsviParams {
+            rho: -0.4,
+            eta: 1.1,
+            gamma: 0.35,
+            expiries: vec![0.25, 1.0, 2.0],
+            thetas: vec![0.01, 0.04, 0.09],
+        };
+        assert!(truth.is_arbitrage_free());
+        let ks = [-0.4, -0.2, 0.0, 0.2, 0.4];
+        let ws0: Vec<f64> = ks
+            .iter()
+            .map(|&k| truth.total_variance_at_theta(k, 0.01))
+            .collect();
+        let ws1: Vec<f64> = ks
+            .iter()
+            .map(|&k| truth.total_variance_at_theta(k, 0.04))
+            .collect();
+        let ws2: Vec<f64> = ks
+            .iter()
+            .map(|&k| truth.total_variance_at_theta(k, 0.09))
+            .collect();
+        let fit = fit_ssvi_arbitrage_free(&[0.25, 1.0, 2.0], &[&ks, &ks, &ks], &[&ws0, &ws1, &ws2])
+            .unwrap();
+        assert!(fit.params.is_arbitrage_free());
+        assert!(fit.rmse < 1e-5, "ssvi rmse = {}", fit.rmse);
+        let lv = fit.params.local_vol(0.0, 0.5).unwrap();
+        assert!(lv > 0.0 && lv.is_finite());
     }
 }

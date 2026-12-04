@@ -188,6 +188,60 @@ impl Rng {
         self.spare = Some(r * sin);
         r * cos
     }
+
+    /// Advances the generator state by `2^128` steps (Blackman & Vigna jump
+    /// polynomial for `xoshiro256++`) and clears any cached Box-Muller normal.
+    ///
+    /// This gives `2^128` non-overlapping sub-streams of length `2^128` each,
+    /// providing a mathematical guarantee against stream overlap.
+    pub fn jump(&mut self) {
+        const JUMP: [u64; 4] = [
+            0x180ec6d33cfd0aba,
+            0xd5a61266f0c9392c,
+            0xa9582618e03fc9aa,
+            0x39abdc4529b1661c,
+        ];
+        self.jump_with(JUMP);
+    }
+
+    /// Advances the generator state by `2^192` steps (Blackman & Vigna long-jump
+    /// polynomial for `xoshiro256++`) and clears any cached Box-Muller normal.
+    pub fn long_jump(&mut self) {
+        const LONG_JUMP: [u64; 4] = [
+            0x76e15d3efefdcbbf,
+            0xc5004e441c522fb3,
+            0x77710069854ee241,
+            0x39109bb02acbe635,
+        ];
+        self.jump_with(LONG_JUMP);
+    }
+
+    /// Returns a cloned generator advanced by `2^128` steps via [`Rng::jump`].
+    pub fn jumped(&self) -> Self {
+        let mut out = self.clone();
+        out.jump();
+        out
+    }
+
+    fn jump_with(&mut self, poly: [u64; 4]) {
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        let mut s3 = 0u64;
+        for &word in &poly {
+            for b in 0..64 {
+                if (word & (1u64 << b)) != 0 {
+                    s0 ^= self.s[0];
+                    s1 ^= self.s[1];
+                    s2 ^= self.s[2];
+                    s3 ^= self.s[3];
+                }
+                let _ = self.next_u64();
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+        self.spare = None;
+    }
 }
 
 /// Derives a per-item seed from a base seed and an index, for batches where

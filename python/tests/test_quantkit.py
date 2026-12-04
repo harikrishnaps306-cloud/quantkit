@@ -262,3 +262,129 @@ def test_dataset_metadata_can_replay_generation():
     assert dataset["metadata"]["checksum"] == replay["metadata"]["checksum"]
     for column in dataset["columns"]:
         np.testing.assert_array_equal(dataset["columns"][column], replay["columns"][column])
+
+
+def test_local_vol_surface_greeks_and_arbitrage_free_svi():
+    flat = qk.VolSurface(100.0, [(0.25, [80.0, 100.0, 120.0], [0.22, 0.22, 0.22]), (1.0, [80.0, 100.0, 120.0], [0.22, 0.22, 0.22])], rate=0.03, div_yield=0.01)
+    assert flat.local_vol(100.0, 0.5) == pytest.approx(0.22, abs=1e-10)
+
+    skew = qk.VolSurface(100.0, [(1.0, [80.0, 90.0, 100.0, 110.0, 120.0], [0.30, 0.25, 0.20, 0.16, 0.14])])
+    gs = skew.surface_greeks(100.0, 1.0, is_call=True, convention="sticky_strike")
+    gd = skew.surface_greeks(100.0, 1.0, is_call=True, convention="sticky_delta")
+    assert gd["delta"] > gs["delta"] + 0.01
+
+    ks = np.array([-0.5, -0.3, -0.1, 0.0, 0.1, 0.3, 0.5])
+    ws = np.array([0.18, 0.08, 0.025, 0.020, 0.026, 0.09, 0.20])
+    fit = qk.svi_fit_arbitrage_free(ks, ws)
+    assert fit["b"] * (1.0 + abs(fit["rho"])) < 4.0
+    assert np.isfinite(fit["rmse"])
+
+
+def test_black76_and_bachelier_models():
+    c76 = qk.black76_price(102.5, 100.0, 0.04, 0.25, 0.75, is_call=True)
+    assert qk.black76_implied_vol(c76, 102.5, 100.0, 0.04, 0.75, is_call=True) == pytest.approx(0.25, abs=1e-12)
+    g76 = qk.black76_greeks(102.5, 100.0, 0.04, 0.25, 0.75, is_call=True)
+    assert g76["rho"] == pytest.approx(-0.75 * c76, abs=1e-12)
+
+    cn = qk.bachelier_price(-0.01, -0.005, 0.02, 0.008, 1.0, is_call=True)
+    assert qk.bachelier_implied_vol(cn, -0.01, -0.005, 0.02, 1.0, is_call=True) == pytest.approx(0.008, abs=1e-12)
+    gn = qk.bachelier_greeks(-0.01, -0.005, 0.02, 0.008, 1.0, is_call=True)
+    assert 0.0 < gn["delta"] < 1.0 and gn["gamma"] > 0.0
+
+
+def test_second_order_greeks_gex_and_var_backtest():
+    g2 = qk.bs_second_order_greeks(105.0, 100.0, 0.04, 0.25, 0.75, is_call=True, div_yield=0.015)
+    assert all(np.isfinite(v) for v in g2.values())
+
+    gex = qk.dealer_gex(
+        100.0,
+        np.array([90.0, 100.0, 110.0]),
+        np.array([0.25, 0.20, 0.22]),
+        np.array([0.25, 0.25, 0.25]),
+        np.array([1000.0, 500.0, 1200.0]),
+        np.array([False, True, True]),
+        rate=0.02,
+    )
+    assert gex["put_wall"] == 90.0 and gex["call_wall"] == 110.0
+    assert 90.0 < gex["gamma_flip"] < 100.0
+
+    r = np.full(100, 0.005)
+    r[[10, 30, 50, 70, 90]] = -0.03
+    rep = qk.backtest_var(r, np.full(100, 0.02), confidence=0.95, es_forecasts=np.full(100, 0.025))
+    assert rep["exceedances"] == 5
+    assert rep["kupiec_p_value"] == pytest.approx(1.0, abs=1e-12)
+    assert rep["es_mean_exceedance_residual"] == pytest.approx(0.005, abs=1e-12)
+
+
+def test_sabr_ssvi_and_exotics():
+    strikes = np.array([80.0, 90.0, 100.0, 110.0, 120.0])
+    vols = np.array([qk.sabr_implied_vol(100.0, k, 1.0, 0.25, 0.5, -0.35, 0.45) for k in strikes])
+    sfit = qk.sabr_fit(100.0, 1.0, strikes, vols, beta=0.5)
+    assert sfit["rmse"] < 1e-5
+
+    ks = [-0.4, -0.2, 0.0, 0.2, 0.4]
+    ssvi = qk.ssvi_fit_arbitrage_free(
+        [0.25, 1.0],
+        [ks, ks],
+        [[0.015, 0.012, 0.010, 0.011, 0.014], [0.055, 0.045, 0.040, 0.043, 0.052]],
+    )
+    assert ssvi["is_arbitrage_free"] is True
+
+    van = qk.bs_price(100.0, 105.0, 0.04, 0.25, 1.0, is_call=True, div_yield=0.01)
+    c_di = qk.barrier_price(100.0, 105.0, 0.04, 0.25, 1.0, 85.0, "down_and_in", 0.0, True, 0.01)
+    c_do = qk.barrier_price(100.0, 105.0, 0.04, 0.25, 1.0, 85.0, "down_and_out", 0.0, True, 0.01)
+    assert c_di + c_do == pytest.approx(van, abs=1e-12)
+
+    geom = qk.asian_geometric_price(100.0, 100.0, 0.05, 0.25, 1.0, fixings=12, is_call=True)
+    arith, se = qk.asian_arithmetic_mc(100.0, 100.0, 0.05, 0.25, 1.0, fixings=12, is_call=True, paths=10_000, seed=7)
+    assert arith >= geom - 3.0 * se and se < 0.02
+
+    lv = qk.ssvi_local_vol(0.0, 0.5, ssvi["rho"], ssvi["eta"], ssvi["gamma"], ssvi["expiries"], ssvi["thetas"])
+    assert np.isfinite(lv) and lv > 0.0
+
+    ds_smile = qk.make_smile_dataset(0.04, 0.4, -0.4, 0.0, 0.1, rows=200, seed=3, include_boundary=False)
+    assert ds_smile["metadata"]["invariants"]["all_passed"] is True
+    assert len(ds_smile["columns"]["price"]) == 200
+
+
+def test_vectorized_batches_basket_polars_and_local_export(tmp_path):
+    fwds = np.array([95.0, 100.0, 105.0])
+    p76 = qk.black76_price_batch(fwds, 100.0, 0.03, 0.2, 1.0)
+    iv76 = qk.black76_implied_vol_batch(p76, fwds, 100.0, 0.03, 1.0)
+    np.testing.assert_allclose(iv76, 0.2, atol=1e-11)
+
+    fn = np.array([-0.01, 0.0, 0.01])
+    pn = qk.bachelier_price_batch(fn, 0.0, 0.02, 0.008, 1.0)
+    ivn = qk.bachelier_implied_vol_batch(pn, fn, 0.0, 0.02, 1.0)
+    np.testing.assert_allclose(ivn, 0.008, atol=1e-11)
+
+    g2 = qk.bs_second_order_greeks_batch(fwds, 100.0, 0.03, 0.2, 1.0)
+    assert g2["vanna"].shape == (3,) and np.all(np.isfinite(g2["volga"]))
+
+    bp = qk.barrier_price_batch(fwds, 100.0, 0.03, 0.2, 1.0, 85.0, "down_and_out")
+    assert bp.shape == (3,) and np.all(bp >= 0.0)
+
+    mm = qk.basket_moment_matched_price([100.0, 100.0], [0.5, 0.5], [0.2, 0.3], [1.0, 0.4, 0.4, 1.0], 100.0, 0.05, 1.0)
+    mc_p, mc_se = qk.basket_mc([100.0, 100.0], [0.5, 0.5], [0.2, 0.3], [1.0, 0.4, 0.4, 1.0], 100.0, 0.05, 1.0, paths=20_000, seed=7)
+    assert abs(mc_p - mm) < 0.25 and mc_se > 0.0
+
+    polars = pytest.importorskip("polars")
+    from quantkit import export, polars_ext
+
+    df = polars.DataFrame({
+        "spot": [100.0, 100.0, 100.0],
+        "strike": [90.0, 100.0, 110.0],
+        "rate": [0.02, 0.02, 0.02],
+        "volatility": [0.25, 0.20, 0.22],
+        "expiry": [0.25, 0.25, 0.25],
+        "open_interest": [1000.0, 500.0, 1200.0],
+        "is_call": [False, True, True],
+    })
+    df_p = polars_ext.add_bs_price(df)
+    assert "bs_price" in df_p.columns
+    gex = polars_ext.chain_dealer_gex(df, 100.0, rate=0.02)
+    assert gex["put_wall"] == 90.0 and gex["call_wall"] == 110.0
+
+    ds = qk.make_dataset(rows=25, seed=1, include_boundary=False)
+    paths = export.save_dataset(ds, tmp_path, name="local_test", fmt="parquet")
+    assert paths["data"].exists() and paths["metadata"].exists()

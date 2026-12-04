@@ -3,11 +3,23 @@
 //! Options pricing, Greeks, implied volatility and portfolio risk metrics.
 //!
 //! * [`bsm`]: Black-Scholes-Merton European prices with a continuous dividend yield
+//! * [`black`]: numerically stable normalised Black function in the log-domain
+//! * [`black76`]: Black-76 pricing, Greeks, and implied volatility for forwards/futures
+//! * [`bachelier`]: normal-model pricing, Greeks, and implied volatility (including negative strikes/forwards)
 //! * [`binomial`]: Cox-Ross-Rubinstein tree for American (and European) options
-//! * [`greeks`]: analytic BSM Greeks and bump-and-reprice numerical Greeks
-//! * [`implied_vol`]: Newton-Raphson solver with a bisection fallback
-//! * [`risk`]: VaR, CVaR, Sharpe, Sortino, max drawdown, volatility
+//! * [`exotics`]: analytical Reiner-Rubinstein barriers and geometric/arithmetic Asian options
+//! * [`basket`]: multi-asset basket pricing (Levy moment matching and Cholesky Monte Carlo)
+//! * [`mc`]: seeded European and Longstaff-Schwartz American Monte Carlo
+//! * [`greeks`]: analytic BSM first/second-order Greeks and bump-and-reprice numerical Greeks
+//! * [`gex`]: chain-level dealer gamma/vanna/charm exposure, walls, and gamma flip
+//! * [`implied_vol`]: log-domain Halley/Newton solver with bisection fallback
+//! * [`surface`]: volatility surfaces, arbitrage checks, Dupire local vol, surface Greeks, SABR, SVI, and SSVI
+//! * [`batch`]: vectorised batch pricing, Greeks, and implied volatility
+//! * [`detailed`]: per-row batch diagnostics with status codes
+//! * [`dataset`]: reproducible, self-auditing synthetic option-pricing datasets
+//! * [`risk`]: VaR, CVaR, VaR/ES backtesting (Kupiec/Christoffersen), Sharpe, Sortino, max drawdown, volatility
 //! * [`dist`]: standard normal pdf, cdf and inverse cdf
+//! * [`limits`]: documented supported input domain bounds
 //!
 //! Inputs are validated once, when an [`OptionParams`] is built. Fallible
 //! functions return [`Result`] with a [`QuantError`]; nothing panics on bad
@@ -33,14 +45,19 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bachelier;
+pub mod basket;
 pub mod batch;
 pub mod binomial;
 pub mod black;
+pub mod black76;
 pub mod bsm;
 pub mod dataset;
 pub mod detailed;
 pub mod dist;
 mod error;
+pub mod exotics;
+pub mod gex;
 pub mod greeks;
 pub mod implied_vol;
 pub mod limits;

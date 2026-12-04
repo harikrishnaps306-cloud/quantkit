@@ -347,6 +347,164 @@ pub fn annualized_volatility(returns: &[f64], periods_per_year: f64) -> Result<f
     finite(sample_std(returns)? * periods_per_year.sqrt())
 }
 
+/// Out-of-sample Value-at-Risk and Expected Shortfall backtest diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VarBacktestReport {
+    /// Number of observations evaluated.
+    pub observations: usize,
+    /// Number of VaR exceedances (`return < -var_forecast`).
+    pub exceedances: usize,
+    /// Expected exceedance rate `1 - confidence`.
+    pub expected_rate: f64,
+    /// Observed exceedance rate `exceedances / observations`.
+    pub observed_rate: f64,
+    /// Kupiec (1995) Proportion-of-Failures likelihood ratio statistic (`chi^2_1`).
+    pub kupiec_lr: f64,
+    /// Exact `chi^2_1` p-value for the Kupiec POF test.
+    pub kupiec_p_value: f64,
+    /// Christoffersen (1998) Markov independence likelihood ratio statistic (`chi^2_1`).
+    pub christoffersen_ind_lr: f64,
+    /// Exact `chi^2_1` p-value for the Christoffersen independence test.
+    pub christoffersen_ind_p_value: f64,
+    /// Christoffersen conditional coverage statistic `kupiec_lr + christoffersen_ind_lr` (`chi^2_2`).
+    pub christoffersen_cc_lr: f64,
+    /// Exact `chi^2_2` p-value for conditional coverage.
+    pub christoffersen_cc_p_value: f64,
+    /// Mean exceedance residual `mean((-return) - es_forecast)` on exceedance days, if ES forecasts were supplied.
+    pub es_mean_exceedance_residual: Option<f64>,
+}
+
+fn chi2_1_sf(x: f64) -> f64 {
+    if x <= 0.0 {
+        1.0
+    } else {
+        libm::erfc((0.5 * x).sqrt())
+    }
+}
+
+fn x_ln_p(x: usize, p: f64) -> f64 {
+    if x == 0 {
+        0.0
+    } else {
+        (x as f64) * libm::log(p)
+    }
+}
+
+/// Backtests VaR (and optionally Expected Shortfall) forecasts against realized
+/// returns using Kupiec POF and Christoffersen independence / conditional
+/// coverage tests.
+///
+/// VaR and ES forecasts are positive loss thresholds (matching
+/// [`historical_var`] / [`historical_cvar`]); an exceedance occurs when
+/// `returns[t] < -var_forecasts[t]`.
+pub fn backtest_var(
+    returns: &[f64],
+    var_forecasts: &[f64],
+    confidence: f64,
+    es_forecasts: Option<&[f64]>,
+) -> Result<VarBacktestReport> {
+    validate("returns", returns)?;
+    validate("var_forecasts", var_forecasts)?;
+    validate_confidence(confidence)?;
+    if returns.len() != var_forecasts.len() {
+        return Err(QuantError::InvalidInput {
+            name: "var_forecasts",
+            reason: "must have the same length as returns",
+        });
+    }
+    if returns.len() < 2 {
+        return Err(QuantError::InvalidInput {
+            name: "returns",
+            reason: "need at least 2 observations for backtesting",
+        });
+    }
+    if let Some(es) = es_forecasts {
+        validate("es_forecasts", es)?;
+        if es.len() != returns.len() {
+            return Err(QuantError::InvalidInput {
+                name: "es_forecasts",
+                reason: "must have the same length as returns",
+            });
+        }
+    }
+
+    let n = returns.len();
+    let expected_rate = 1.0 - confidence;
+    let mut exceedances = 0usize;
+    let mut n00 = 0usize;
+    let mut n01 = 0usize;
+    let mut n10 = 0usize;
+    let mut n11 = 0usize;
+    let mut prev_hit = false;
+    let mut es_sum = 0.0;
+
+    for i in 0..n {
+        let hit = returns[i] < -var_forecasts[i];
+        if hit {
+            exceedances += 1;
+            if let Some(es) = es_forecasts {
+                es_sum += (-returns[i]) - es[i];
+            }
+        }
+        if i > 0 {
+            match (prev_hit, hit) {
+                (false, false) => n00 += 1,
+                (false, true) => n01 += 1,
+                (true, false) => n10 += 1,
+                (true, true) => n11 += 1,
+            }
+        }
+        prev_hit = hit;
+    }
+
+    let observed_rate = exceedances as f64 / n as f64;
+    let ll_null = x_ln_p(exceedances, expected_rate) + x_ln_p(n - exceedances, 1.0 - expected_rate);
+    let ll_alt = x_ln_p(exceedances, observed_rate) + x_ln_p(n - exceedances, 1.0 - observed_rate);
+    let kupiec_lr = (2.0 * (ll_alt - ll_null)).max(0.0);
+    let kupiec_p_value = chi2_1_sf(kupiec_lr);
+
+    let m0 = n00 + n01;
+    let m1 = n10 + n11;
+    let m_tot = m0 + m1;
+    let pi = (n01 + n11) as f64 / m_tot as f64;
+    let ll_ind_null = x_ln_p(n01 + n11, pi) + x_ln_p(n00 + n10, 1.0 - pi);
+    let ll_ind_alt = if m0 > 0 {
+        let pi0 = n01 as f64 / m0 as f64;
+        x_ln_p(n01, pi0) + x_ln_p(n00, 1.0 - pi0)
+    } else {
+        0.0
+    } + if m1 > 0 {
+        let pi1 = n11 as f64 / m1 as f64;
+        x_ln_p(n11, pi1) + x_ln_p(n10, 1.0 - pi1)
+    } else {
+        0.0
+    };
+    let christoffersen_ind_lr = (2.0 * (ll_ind_alt - ll_ind_null)).max(0.0);
+    let christoffersen_ind_p_value = chi2_1_sf(christoffersen_ind_lr);
+    let christoffersen_cc_lr = kupiec_lr + christoffersen_ind_lr;
+    let christoffersen_cc_p_value = libm::exp(-0.5 * christoffersen_cc_lr);
+
+    let es_mean_exceedance_residual = match es_forecasts {
+        Some(_) if exceedances > 0 => Some(es_sum / exceedances as f64),
+        _ => None,
+    };
+
+    Ok(VarBacktestReport {
+        observations: n,
+        exceedances,
+        expected_rate,
+        observed_rate,
+        kupiec_lr,
+        kupiec_p_value,
+        christoffersen_ind_lr,
+        christoffersen_ind_p_value,
+        christoffersen_cc_lr,
+        christoffersen_cc_p_value,
+        es_mean_exceedance_residual,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +645,29 @@ mod tests {
     fn single_observation_historical_works() {
         assert_eq!(historical_var(&[-0.03], 0.99).unwrap(), 0.03);
         assert_eq!(historical_cvar(&[-0.03], 0.99).unwrap(), 0.03);
+    }
+
+    #[test]
+    fn backtest_var_kupiec_and_christoffersen() {
+        // 100 observations, 5 evenly spaced exceedances -> exact 5% at 95% confidence.
+        let mut r = vec![0.005; 100];
+        for i in [10, 30, 50, 70, 90] {
+            r[i] = -0.03;
+        }
+        let var = vec![0.02; 100];
+        let es = vec![0.025; 100];
+        let rep = backtest_var(&r, &var, 0.95, Some(&es)).unwrap();
+        assert_eq!(rep.exceedances, 5);
+        assert!(rep.kupiec_lr < 1e-12);
+        assert!((rep.kupiec_p_value - 1.0).abs() < 1e-12);
+        assert!((rep.es_mean_exceedance_residual.unwrap() - 0.005).abs() < 1e-12);
+
+        // Clustered exceedances should trigger Christoffersen independence rejection.
+        let mut clustered = vec![0.005; 100];
+        for item in &mut clustered[10..15] {
+            *item = -0.03;
+        }
+        let rep_c = backtest_var(&clustered, &var, 0.95, None).unwrap();
+        assert!(rep_c.christoffersen_ind_p_value < 0.001);
     }
 }

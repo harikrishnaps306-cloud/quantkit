@@ -303,9 +303,24 @@ pub fn solve_detailed(
             lo = s;
         }
 
-        // Newton on f(s) = ln b(s) - ln beta; f' = (db/ds) / b.
+        // Halley's method on f(s) = ln b(xo, s) - ln beta, falling back to
+        // Newton and then geometric bisection if a step leaves the bracket.
+        // Using d/ds ln(b_s) = xo^2 / s^3 - s / 4 gives f''/f' for free.
         let slope = libm::exp(ln_normalised_vega(xo, s) - ln_b);
-        let candidate = s - f / slope;
+        let d2_ratio = (xo * xo) / (s * s * s) - 0.25 * s - slope;
+        let halley_denom = slope * (1.0 - 0.5 * (f / slope) * d2_ratio);
+        let halley_candidate = if halley_denom.is_finite() && halley_denom > 0.0 {
+            s - f / halley_denom
+        } else {
+            f64::NAN
+        };
+        let newton_candidate = s - f / slope;
+        let candidate =
+            if halley_candidate.is_finite() && halley_candidate > lo && halley_candidate < hi {
+                halley_candidate
+            } else {
+                newton_candidate
+            };
         if slope.is_finite() && slope > 0.0 && candidate > lo && candidate < hi {
             s = candidate;
             newton_steps += 1;
