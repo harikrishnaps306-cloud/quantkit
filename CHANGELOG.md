@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - `bachelier`, `basket`, `black76`, `exotics`, `gex` modules: normal-model (Bachelier) pricing/Greeks/implied vol including negative strikes and forwards; multi-asset basket pricing via Levy moment matching and Cholesky Monte Carlo; Black-76 pricing/Greeks/implied vol for forwards and futures; analytical Reiner-Rubinstein barrier and geometric/arithmetic Asian option pricing; chain-level dealer gamma/vanna/charm exposure with walls and gamma flip.
 - `greeks::analytic_second_order` / `SecondOrderGreeks`: closed-form vanna, volga, charm, speed, color.

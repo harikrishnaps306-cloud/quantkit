@@ -1,6 +1,6 @@
 [package]
 name = "quantkit-py"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Harikrishna Paykatt Valliaparambil"]
 description = "Python bindings for the quantkit options pricing and risk library."
@@ -16,5 +16,5 @@ crate-type = ["cdylib"]
 [dependencies]
 numpy = "0.30.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
-quantkit = { version = "0.2.0", path = "..", features = ["parallel"] }
+quantkit = { version = "0.2.1", path = "..", features = ["parallel"] }
 rayon = "1.12.0"
